@@ -61,13 +61,15 @@ def product_bundle(
         artifacts.append(Artifact.json("evidence.json", "evidence", evidence))
     if summary is not None:
         artifacts.append(Artifact.json("summary.json", "summary", summary))
-    if "context" in projections:
-        artifacts.append(
-            Artifact("context.md", "context", "text/markdown", renderer.context().encode())
-        )
-    if "read" in projections:
-        artifacts.append(Artifact("read.md", "read", "text/markdown", renderer.read().encode()))
-    return tuple(artifacts)
+    return (*artifacts, *markdown_bundle(renderer, projections))
+
+
+def markdown_bundle(renderer: Renderer, projections: Collection[str]) -> ArtifactBundle:
+    return tuple(
+        Artifact(f"{name}.md", name, "text/markdown", render().encode())
+        for name, render in (("context", renderer.context), ("read", renderer.read))
+        if name in projections
+    )
 
 
 def write_bundle(lane: Path, bundle: ArtifactBundle) -> list[ArtifactRef]:

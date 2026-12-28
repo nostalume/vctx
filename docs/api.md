@@ -58,8 +58,14 @@ For normal retention configuration, replace `output.retain_media` with:
 
 ```toml
 [output]
-source_assets = "consumed" # or "complete"
+source_assets = "consumed" # or "omitted" or "complete"
 ```
+
+`omitted` keeps original media and native subtitle files out of new output
+lanes. Source caching is independent. Local input metadata uses the basename
+in this mode. A requested visual product may still include derived frames.
+Reusing an existing lane preserves its assets. To remove them, prepare a new
+pack or explicitly rebuild the selected source.
 
 `consumed` preserves files acquired by product work. `complete` explicitly admits
 the additional network and storage cost of every audio, video, or native-subtitle
@@ -89,7 +95,7 @@ grammar under [Selectors](#selectors).
 ### Prepare
 
 ```console
-vctx prepare INPUT... --out PACK [OPTIONS]
+vctx prepare INPUT... [--out PACK] [OPTIONS]
 ```
 
 Important options:
@@ -100,7 +106,8 @@ Important options:
 | `--asr`, `--ocr`, `--vision` | Override one capability selector |
 | `--asr-quality fast|balanced|accurate` | Transcript speed/quality intent; balanced is default |
 | `--media-quality auto|fast|balanced|high` | URL visual media policy |
-| `--source-assets consumed|complete` | Retain used roles or every reported source role |
+| `--out PACK` | Override `output.directory`. Supply one of the two. |
+| `--source-assets` | Choose `omitted`, `consumed` or `complete` |
 | `--max-runtime SECONDS` | Hard 1..86400 second wall-clock limit; expiry exits 124 |
 | `--profile-json FILE` | Stream bounded JSONL phase events to a diagnostic file |
 | `--start SECONDS`, `--end SECONDS` | Transcribe only the selected absolute interval |
@@ -129,6 +136,21 @@ matching revisions, and fetches only missing roles when raising a lane to
 complete. A changed revision conflicts unless `--overwrite` is explicit.
 Publication swaps one complete filesystem generation. Unknown or corrupt
 existing output is refused, including with `--overwrite`.
+
+For an unchanged source, new chunk limits rebuild the chunks and their Markdown
+views from the saved transcript. Adding a view alone needs no transcription.
+Changing the ASR model or interval selects a matching transcription or runs
+recognition again. A clip and the full recording share one lane. Use another
+`--out` directory to keep both. A failed refresh preserves the previous
+transcript, and successful siblings in a batch can still be saved.
+
+Offline preparation can use cached audio when subtitles are absent. Keep the
+selected local model available. To read an existing pack without its cache,
+use `vctx render`.
+
+New local inputs on the same volume use paths relative to the parent of the
+pack for identity. Move inputs and pack together, keeping that layout intact.
+Existing absolute-path IDs are recognized at their original paths.
 
 When `--max-runtime` expires, vctx terminates the worker process tree and prints
 the stable `deadline_exceeded` category. A prior complete pack is preserved; an
@@ -301,7 +323,9 @@ string is not an enum and is validated by its owning provider or adapter.
 | `output.projections` | set of `context`, `read`; both | Markdown projections published in every source lane. Canonical JSON remains authoritative. |
 | `output.chunk_max_chars` | integer, `6000` | Maximum transcript characters per canonical chunk. |
 | `output.chunk_max_seconds` | integer or omitted | Optional maximum time span per chunk. Omission disables the time limit. |
-| `output.source_assets` | `consumed` or `complete`; `consumed` | Retains only assets acquired by requested products, or acquires every source capability reported for the admitted revision. |
+| `output.directory` | optional path | Default pack directory relative to the selected TOML file. An explicit `--out` is relative to the working directory. |
+| `output.source_assets` | `omitted`, `consumed`, `complete` (default `consumed`) | Omit originals, retain acquired files or acquire every reported source role. |
+| `source.yt_dlp.allow_video_fallback` | boolean, default `true` | Set to `false` to require an audio-only stream when downloading ASR input. |
 
 Each evidence policy accepts a terse string, for example `ocr = "none"`, or an
 explicit table exposing its `enabled` and `use` fields:
@@ -441,6 +465,11 @@ route, and provider are bounded open strings rather than enums. Their observed
 values remain inspectable without making provider extensions a schema change.
 
 ## Failure and effect policy
+
+For multiple inputs, batch errors report one-based input positions. Check the
+source outcomes in a partial pack before retrying. A successful prepare that
+only reuses an already successful pack preserves the last published run and
+timestamp. Retrying a partial pack can publish a new generation.
 
 | Code | Meaning |
 | --- | --- |

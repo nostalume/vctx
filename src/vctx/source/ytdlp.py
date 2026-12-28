@@ -267,7 +267,7 @@ def _download_params(request: MediaRequest, options: YtDlpSourceOptions) -> YtDl
     }
     _apply_source_options(params, options)
     if request.kind == "asr_audio":
-        params["format"] = "bestaudio/best"
+        params["format"] = "bestaudio/best" if options.allow_video_fallback else "bestaudio"
         return params
     params["format"] = _visual_format(request.profile)
     return params

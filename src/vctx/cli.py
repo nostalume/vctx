@@ -218,7 +218,7 @@ def models_prune_command(
 @app.command("prepare")
 def prepare_command(
     inputs: list[str],
-    out: Annotated[Path, typer.Option("--out", help="Output directory for durable artifacts.")],
+    out: Annotated[Path | None, typer.Option("--out", help="Override output.directory.")] = None,
     overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
     chunk_max_chars: Annotated[int | None, typer.Option("--chunk-max-chars")] = None,
     chunk_max_seconds: Annotated[int | None, typer.Option("--chunk-max-seconds")] = None,
@@ -233,7 +233,7 @@ def prepare_command(
     vision: Annotated[str | None, typer.Option("--vision", help="Vision selector.")] = None,
     source_assets: Annotated[
         SourceAssets | None,
-        typer.Option("--source-assets", help="Retain consumed or complete source assets."),
+        typer.Option("--source-assets", help="Choose which source files to keep in the pack."),
     ] = None,
     no_retain_media: Annotated[bool, typer.Option("--no-retain-media", hidden=True)] = False,
     offline: Annotated[bool | None, typer.Option("--offline", help="Deny network routes.")] = None,
@@ -423,7 +423,6 @@ def _resolved(cache_dir: Path | None, config: Path | None, *, asr: str | None = 
     return load_resolved_config(
         PrepareRequest(
             inputs=["operation"],
-            out_dir=Path("."),
             cache_dir=cache_dir,
             config_path=config,
             asr_use=asr,

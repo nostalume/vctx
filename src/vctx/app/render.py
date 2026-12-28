@@ -1,18 +1,16 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 from urllib.parse import quote
 
 from vctx.artifact.manifest import ManifestSource
-from vctx.artifact.publish import open_pack, verify_required
+from vctx.artifact.publish import load_required, open_pack
 from vctx.errors import VctxError
 from vctx.projection import Renderer
-from vctx.source.session import VideoMetadata
-from vctx.summary import Summary
-from vctx.transcript import ChunkSet, Transcript
+from vctx.transcript import ChunkSet
 from vctx.visual.evidence import Evidence
 
 type RenderFormat = Literal["context", "read", "transcript"]
@@ -42,23 +40,9 @@ def render_pack(
     root = pack.resolve()
     manifest = open_pack(root)
     source = _select_source(manifest.sources, source_key)
-    kinds = _required_kinds(source, format)
-    loaded = verify_required(root, source.key, kinds)
-    transcript = cast(Transcript, loaded["transcript"])
-    chunks = cast(
-        ChunkSet,
-        loaded.get("chunks")
-        or ChunkSet(source_id=transcript.source_id, strategy="none", chunks=[]),
-    )
-    evidence = cast(Evidence | None, loaded.get("evidence"))
-    renderer = Renderer(
-        cast(VideoMetadata, loaded["metadata"]),
-        transcript,
-        chunks,
-        evidence,
-        cast(Summary | None, loaded.get("summary")),
-        _frame_links(root / source.path, evidence, out),
-    )
+    renderer = load_renderer(root, source, text_only=format == "transcript")
+    if renderer.evidence:
+        renderer = replace(renderer, links=_frame_links(root / source.path, renderer.evidence, out))
     content = {
         "context": renderer.context,
         "read": renderer.read,
@@ -93,18 +77,22 @@ def _select_source(sources: list[ManifestSource], source_key: str | None) -> Man
     return sources[0]
 
 
-def _required_kinds(source: ManifestSource, format: RenderFormat) -> set[str]:
+def load_renderer(root: Path, source: ManifestSource, *, text_only: bool = False) -> Renderer:
     kinds = {"metadata", "transcript"}
-    if format == "transcript":
-        return kinds
-    kinds.add("chunks")
-    available = {artifact.kind for artifact in source.artifacts}
-    return kinds | ({"evidence", "summary"} & available)
+    if not text_only:
+        kinds.add("chunks")
+        kinds.update({"evidence", "summary"} & {a.kind for a in source.artifacts})
+    data = load_required(root, source, kinds)
+    return Renderer(
+        data["metadata"],
+        data["transcript"],
+        data.get("chunks") or ChunkSet(source_id=source.id, strategy="none", chunks=[]),
+        data.get("evidence"),
+        data.get("summary"),
+    )
 
 
-def _frame_links(lane: Path, evidence: Evidence | None, out: Path | None) -> dict[str, str]:
-    if evidence is None:
-        return {}
+def _frame_links(lane: Path, evidence: Evidence, out: Path | None) -> dict[str, str]:
     base = out.resolve().parent if out is not None else Path.cwd().resolve()
     return {
         capture.artifact_path: _relative_link(

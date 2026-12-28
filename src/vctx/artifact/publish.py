@@ -238,40 +238,30 @@ def verify_required(root: Path, source_key: str, kinds: set[str]) -> dict[str, A
     source = next((item for item in manifest.sources if item.key == source_key), None)
     if source is None:
         raise OutputExistsError(f"source lane is not present in pack: {source_key}")
-    refs = {artifact.kind: artifact for artifact in source.artifacts}
-    if len(refs) != len(source.artifacts):
-        repeated = {
-            item.kind
-            for item in source.artifacts
-            if sum(other.kind == item.kind for other in source.artifacts) > 1
-        }
-        if repeated - {"visual_frame"}:
+    return load_required(root, source, kinds)
+
+
+def load_required(root: Path, source: ManifestSource, kinds: set[str]) -> dict[str, Any]:
+    """Read the requested products of a source from an already opened pack."""
+    refs = {}
+    for ref in source.artifacts:
+        if ref.kind in refs and ref.kind != "visual_frame":
             raise OutputExistsError("required product kind is ambiguous")
-    loaded: dict[str, Any] = {}
-    visiting: set[str] = set()
-
-    def require(kind: str) -> Any:
-        if kind in loaded:
-            return loaded[kind]
-        if kind in visiting:
-            raise ValueError("product dependency cycle")
-        visiting.add(kind)
-        for dependency in _DEPENDENCIES.get(kind, ()):
-            if dependency in refs:
-                require(dependency)
-        ref = refs.get(kind)
-        if ref is None:
-            raise ValueError(f"required product is missing: {kind}")
-        loaded[kind] = _read_artifact(root / source.path, ref, decode=True)
-        visiting.remove(kind)
-        _validate_relations(kind, loaded, source, root / source.path)
-        return loaded[kind]
-
+        refs[ref.kind] = ref
+    lane = root / source.path
+    needed = kinds.copy()
+    for kind in reversed(_DEPENDENCIES):
+        if kind in needed:
+            needed.update(refs.keys() & set(_DEPENDENCIES[kind]))
     try:
-        for kind in sorted(kinds):
-            require(kind)
+        if missing := needed - refs.keys():
+            raise ValueError(f"required product is missing: {min(missing)}")
+        loaded = {kind: _read_artifact(lane, refs[kind]) for kind in needed}
+        for kind in _DEPENDENCIES:
+            if kind in loaded:
+                _validate_relations(kind, loaded, source, lane)
         return loaded
-    except (OSError, ValueError, ValidationError) as exc:
+    except (OSError, ValueError) as exc:
         raise _pack_error(root, exc) from exc
 
 
@@ -295,7 +285,7 @@ def verify_pack(root: Path) -> VerificationReport:
             _verify_complete_lane(root / source.path, source)
             loaded: dict[str, Any] = {}
             for artifact in source.artifacts:
-                decoded = _read_artifact(root / source.path, artifact, decode=True)
+                decoded = _read_artifact(root / source.path, artifact)
                 if decoded is _UNCHECKED:
                     unchecked.add(artifact.kind)
                 else:
@@ -312,21 +302,20 @@ def verify_pack(root: Path) -> VerificationReport:
 
 _UNCHECKED = object()
 _DEPENDENCIES: dict[str, tuple[str, ...]] = {
+    # Dependencies precede their consumers for both loading and validation.
     "chunks": ("transcript",),
     "evidence": ("evidence_plan",),
     "summary": ("transcript", "evidence"),
 }
 
 
-def _read_artifact(lane: Path, ref: ArtifactRef, *, decode: bool) -> Any:
+def _read_artifact(lane: Path, ref: ArtifactRef) -> Any:
     path = lane / Path(ref.path)
     if _linked(path) or not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError("source artifact is missing or linked")
     digest, prefix = _hash_file(path)
     if path.stat().st_size != ref.bytes or digest != ref.sha256:
         raise ValueError(f"source artifact failed integrity verification: {ref.path}")
-    if not decode:
-        return None
     if ref.kind in {"context", "read"}:
         return path.read_text(encoding="utf-8")
     if ref.kind == "visual_frame":
@@ -378,7 +367,7 @@ def _validate_relations(
             ref = refs.get(capture.artifact_path)
             if ref is None or ref.kind != "visual_frame":
                 raise ValueError("evidence capture references an unlisted frame")
-            _read_artifact(lane, ref, decode=True)
+            _read_artifact(lane, ref)
     elif kind == "summary" and "transcript" in loaded:
         summary = loaded["summary"]
         transcript = loaded["transcript"]

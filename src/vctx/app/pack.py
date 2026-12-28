@@ -13,7 +13,13 @@ from vctx.artifact.bundle import write_manifest
 from vctx.artifact.manifest import Manifest, ManifestEffect, RunFailure, build_manifest
 from vctx.artifact.publish import PackPublisher, VerificationReport, verify_pack
 from vctx.config import PrepareRequest, ResolvedConfig, load_resolved_config
-from vctx.errors import ConfigError, OperationCancelledError, SourceConflictError, VctxError
+from vctx.errors import (
+    BatchError,
+    ConfigError,
+    OperationCancelledError,
+    SourceConflictError,
+    VctxError,
+)
 from vctx.source.session import Revision
 
 logger = logging.getLogger(__name__)
@@ -26,20 +32,19 @@ class PrepareResult:
     target: str
     cache_dir: Path
     config_path: Path | None
+    reused: bool = False
 
     def render_cli(self) -> str:
         label = "partial context pack" if self.manifest.status == "partial" else "context pack"
-        config = (
-            str(self.config_path) if self.config_path is not None else "built-in defaults + CLI"
-        )
+        action = "Reused" if self.reused else "Wrote"
         lines = [
-            f"Wrote {label}: {self.out_dir}",
+            f"{action} {label}: {self.out_dir}",
             f"Manifest: {self.out_dir / 'manifest.json'}",
             f"Target: {self.target}",
             f"Status: {self.manifest.status}",
             f"Output: {self.out_dir}",
             f"Cache: {self.cache_dir}",
-            f"Config: {config}",
+            f"Config: {self.config_path or 'built-in defaults + CLI'}",
         ]
         artifacts = [
             f"{source.path}/{artifact.path}"
@@ -69,71 +74,73 @@ class PrepareResult:
 def prepare_context_pack(request: PrepareRequest) -> PrepareResult:
     with phase(logger, "prepare.total"):
         resolved = load_resolved_config(request)
-        _validate_cache_output(request.out_dir, resolved)
-        with PackPublisher(request.out_dir) as publisher:
+        out = request.out_dir or resolved.output.directory
+        if out is None:
+            raise ConfigError("specify --out or set output.directory in vctx.toml")
+        _validate_cache_output(out, resolved)
+        with PackPublisher(out) as publisher:
             previous = publisher.previous
             previous_by_id = {source.id: source for source in previous.sources} if previous else {}
             occupied = {source.key.casefold(): source.id for source in previous_by_id.values()}
             completed: dict[str, Revision | None] = {}
-            seen_inputs: set[str] = set()
-            results: list[SourcePrepared] = []
-            failures: list[RunFailure] = []
+            results: dict[str, SourcePrepared] = {}
+            failures: dict[str, RunFailure] = {}
             first_error: VctxError | None = None
             with RunRuntimes() as runtimes:
-                for value in request.inputs:
-                    if value in seen_inputs:
-                        continue
-                    seen_inputs.add(value)
-                    source_request = request.model_copy(
-                        update={"inputs": [value], "out_dir": publisher.stage}
-                    )
+                for value in dict.fromkeys(request.inputs):
+                    source_request = request.model_copy(update={"inputs": [value]})
                     try:
-                        run = open_prepare_run(source_request, resolved, occupied, runtimes)
-                        result = PreparePipeline(run).prepare(
-                            completed,
-                            previous_by_id,
-                            publisher,
+                        run = open_prepare_run(
+                            source_request, resolved, occupied, runtimes, publisher.stage
                         )
+                        result = PreparePipeline(run).prepare(completed, previous_by_id, publisher)
                     except OperationCancelledError:
                         raise
-                    except SourceConflictError as exc:
-                        first_error = first_error or exc
-                        disputed = next(
-                            (item for item in results if item.source.id == exc.source_id), None
-                        )
-                        if disputed is not None:
-                            results.remove(disputed)
-                            failures.append(_run_failure(disputed.input_value, exc))
-                        publisher.reset_lane(exc.key)
-                        failures.append(_run_failure(value, exc))
-                        continue
                     except VctxError as exc:
                         first_error = first_error or exc
-                        failures.append(_run_failure(value, exc))
+                        if isinstance(exc, SourceConflictError):
+                            disputed = results.pop(exc.source_id, None)
+                            if disputed is not None:
+                                value_before = disputed.input_value
+                                failures[value_before] = _run_failure(value_before, exc)
+                            publisher.reset_lane(exc.key)
+                        failures[value] = _run_failure(value, exc)
                         continue
                     if result is None:
                         continue
-                    results.append(result)
+                    results[result.source.id] = result
                     first_error = first_error or result.error
+            if first_error and len(request.inputs) > 1:
+                failed = failures.keys() | {r.input_value for r in results.values() if r.error}
+                positions = [i for i, v in enumerate(request.inputs, 1) if v in failed]
+                first_error = BatchError(first_error, positions)
             if not results:
                 assert first_error is not None
                 raise first_error
-            merged = dict(previous_by_id)
-            merged.update((result.source.id, result.source) for result in results)
-            manifest = build_manifest(
-                vctx_version(),
-                list(merged.values()),
-                incomplete=first_error is not None,
-                previous=previous,
-                failures=failures,
-                requested_target=resolved.target.value,
-            )
-            write_manifest(publisher.stage, manifest)
-            publisher.commit(manifest)
+            if (
+                previous is not None
+                and previous.status == "ok"
+                and first_error is None
+                and all(previous_by_id.get(k) is v.source for k, v in results.items())
+            ):
+                manifest = previous
+            else:
+                previous_by_id.update((k, v.source) for k, v in results.items())
+                manifest = build_manifest(
+                    vctx_version(),
+                    list(previous_by_id.values()),
+                    incomplete=first_error is not None,
+                    previous=previous,
+                    failures=list(failures.values()),
+                    requested_target=resolved.target.value,
+                )
+                write_manifest(publisher.stage, manifest)
+                publisher.commit(manifest)
         if first_error is not None:
             raise first_error
         return PrepareResult(
-            out_dir=request.out_dir,
+            out_dir=out,
+            reused=manifest is previous,
             manifest=manifest,
             target=resolved.target.value,
             cache_dir=resolved.cache.source_dir,
@@ -158,7 +165,7 @@ def _run_failure(value: str, error: VctxError) -> RunFailure:
     return RunFailure(
         input_sha256=hashlib.sha256(value.encode()).hexdigest(),
         category=type(error).__name__.removesuffix("Error").lower(),
-        diagnostic="source admission failed",
+        diagnostic="source preparation failed",
     )
 
 

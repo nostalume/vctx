@@ -182,6 +182,7 @@ class ChunkSet(BaseModel):
     source_id: str
     strategy: str
     chunks: list[TranscriptChunk]
+    options: ChunkOptions | None = None
 
 
 def _language_label(evidence: LanguageEvidence) -> str | None:
@@ -268,7 +269,9 @@ def chunk_transcript(transcript: Transcript, options: ChunkOptions) -> ChunkSet:
         chunks.append(_build_chunk(len(chunks) + 1, pending))
     if not chunks:
         raise EmptyChunksError(f"chunking produced no chunks for {transcript.source_id}")
-    return ChunkSet(source_id=transcript.source_id, strategy="chars-v1", chunks=chunks)
+    return ChunkSet(
+        source_id=transcript.source_id, strategy="chars-v1", chunks=chunks, options=options
+    )
 
 
 def _timestamp_to_seconds(value: str) -> float:

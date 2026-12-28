@@ -15,8 +15,8 @@ from vctx.visual.plan import EvidencePlan, EvidencePlanner, FrameProcessor, Plan
 from vctx.visual.processors import OcrUnavailable, RapidOcr, VisionProcessor
 
 if TYPE_CHECKING:
-    from vctx.app.prepare import TranscriptProducts
     from vctx.app.run import PrepareRun
+    from vctx.transcript import Transcript
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ class EvidencePipeline:
     def __init__(self, run: PrepareRun) -> None:
         self.run = run
 
-    def produce(self, prepared: TranscriptProducts) -> EvidenceOutcome:
+    def produce(self, transcript: Transcript) -> EvidenceOutcome:
         if not self.run.resolved.evidence.planner.enabled:
             return EvidenceOutcome("ready", None, None)
         planner = self.run.planner_ai_route()
@@ -47,7 +47,7 @@ class EvidencePipeline:
         try:
             with phase(logger, "evidence.plan"):
                 plan = EvidencePlanner(self.run.ai_client(planner), processors=processors).plan(
-                    prepared.transcript
+                    transcript
                 )
         except ValueError as exc:
             return self._unavailable(str(exc))
@@ -97,7 +97,7 @@ class EvidencePipeline:
             media = self.run.media.find(self.run.visual_media_request())
             assert media is not None
             with phase(logger, "visual.capture"):
-                batch = capture(media, assessment.frames, self.run.request.out_dir)
+                batch = capture(media, assessment.frames, self.run.out_dir)
         except FrameError as exc:
             self.run.manifest.add_step("transform.visual_capture", "warning", str(exc))
             self.run.manifest.warn(str(exc))
@@ -114,7 +114,7 @@ class EvidencePipeline:
         evidence = Evidence.from_observations(
             plan,
             batch,
-            self.run.request.out_dir,
+            self.run.out_dir,
             ocr=ocr,
             vision=vision,
         )
@@ -136,7 +136,7 @@ class EvidencePipeline:
             "partial" if partial else "ready",
             evidence,
             plan,
-            tuple(_visual_frame_refs(batch, self.run.request.out_dir)),
+            tuple(_visual_frame_refs(batch, self.run.out_dir)),
             tuple(omissions),
             tuple(plan.receipts),
         )

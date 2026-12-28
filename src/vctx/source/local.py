@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import Literal
 
@@ -30,17 +30,12 @@ from vctx.transcript import (
 )
 
 SUPPORTED_TRANSCRIPT_SUFFIXES: dict[str, Literal["srt", "vtt"]] = {".srt": "srt", ".vtt": "vtt"}
-SUPPORTED_MEDIA_SUFFIXES = {".wav", ".mp3", ".m4a", ".mp4", ".webm"}
 AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a"}
-VIDEO_SUFFIXES = {".mp4", ".webm"}
+SUPPORTED_MEDIA_SUFFIXES = AUDIO_SUFFIXES | {".mp4", ".webm"}
 
 
-def _file_digest(path: Path) -> str:
-    digest = sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+def local_id(path: Path) -> str:
+    return "local__" + sha256(str(path).casefold().encode()).hexdigest()[:12]
 
 
 @dataclass
@@ -73,10 +68,7 @@ class LocalFileSession:
         )
         self.receipts.append(
             EffectReceipt(
-                operation="subtitle",
-                status="succeeded",
-                purpose="transcript",
-                selected_policy=fmt,
+                operation="subtitle", status="succeeded", purpose="transcript", selected_policy=fmt
             )
         )
         return payload
@@ -91,7 +83,7 @@ class LocalFileSession:
             {"audio"} if suffix in AUDIO_SUFFIXES else {"audio", "video"}
         )
         asset = MediaAsset(
-            id=f"local__{self.path.stem}",
+            id=self.record.source_id,
             source=SourceRef(kind="file", value=str(self.path)),
             local_path=self.path,
             container=suffix.removeprefix("."),
@@ -100,6 +92,7 @@ class LocalFileSession:
             format_id="local",
             provider="local-file",
             capabilities=capabilities,
+            sha256=self.record.revision.value,
         )
         self.receipts.append(
             EffectReceipt(
@@ -125,9 +118,10 @@ class LocalFileSourceAdapter:
     ) -> LocalFileSession:
         del permit, options
         path = Path(value)
-        identity = sha256(str(path.resolve()).casefold().encode()).hexdigest()[:12]
+        with path.open("rb") as stream:
+            revision = file_digest(stream, "sha256").hexdigest()
         metadata = VideoMetadata(
-            id=f"local__{identity}",
+            id=local_id(path.resolve()),
             source=SourceRef(kind="file", value=str(path)),
             title=path.stem,
             raw_provider="local-file",
@@ -144,7 +138,7 @@ class LocalFileSourceAdapter:
             path=path,
             record=SourceRecord(
                 source_id=metadata.id,
-                revision=Revision(kind="immutable", value=_file_digest(path)),
+                revision=Revision(kind="immutable", value=revision),
                 observed_at=datetime.now(UTC),
                 metadata=metadata,
                 source_capabilities=capabilities,

@@ -5,6 +5,12 @@ class VctxError(Exception):
     exit_code = 1
 
 
+class BatchError(VctxError):
+    def __init__(self, cause: VctxError, inputs: list[int]) -> None:
+        self.exit_code = cause.exit_code
+        super().__init__(f"{cause}\nFailed input positions: {', '.join(map(str, inputs))}")
+
+
 class ConfigError(VctxError):
     exit_code = 2
 

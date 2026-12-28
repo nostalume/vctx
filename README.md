@@ -61,7 +61,25 @@ summary. The stages are monotonic, so a later target retains all safe earlier
 products. Multiple inputs become independent source directories and are never
 combined into one summary.
 
-Source files live beside their products inside the output lane. The default
+For a collection of transcripts, save this as `vctx.toml` in the collection root.
+
+```toml
+[source.yt_dlp]
+allow_video_fallback = false
+
+[output]
+directory = "sources"
+source_assets = "omitted"
+projections = ["read"]
+```
+
+Run `vctx prepare URL1 URL2` from that directory. The pack contains canonical
+text and reading copies. The local cache can retain downloaded inputs. Use
+`--out` to override the configured directory. Repeating a successful import
+with no changes preserves the manifest. Check `vctx verify sources` after
+copying the pack to another machine.
+
+Source files can also live beside their products inside the output lane. The default
 `--source-assets consumed` retains only assets needed by the requested work;
 `--source-assets complete` retains every audio, video, or native-subtitle role
 reported for the admitted source revision. A later complete request extends the

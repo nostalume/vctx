@@ -44,6 +44,17 @@ def open_asr_input(
     requested: tuple[float, float | None] | None,
     temp_root: Path,
 ) -> Iterator[AsrInput]:
+    if requested is not None and media.duration_seconds is None:
+        import av
+
+        try:
+            with av.open(str(media.local_path)) as container:
+                if container.duration:
+                    media = media.model_copy(
+                        update={"duration_seconds": container.duration / av.time_base}
+                    )
+        except (OSError, ValueError) as exc:
+            raise InvalidTranscriptError("cannot determine source duration") from exc
     interval = admit_interval(media, requested)
     if interval is None:
         duration = media.duration_seconds or 0.0

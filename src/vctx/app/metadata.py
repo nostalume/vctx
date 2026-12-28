@@ -19,7 +19,6 @@ def inspect_metadata(
     resolved = load_resolved_config(
         PrepareRequest(
             inputs=[value],
-            out_dir=Path("."),
             config_path=config_path,
             cache_dir=cache_dir,
             offline=offline,

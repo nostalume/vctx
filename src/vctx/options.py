@@ -18,5 +18,6 @@ class MediaQuality(StrEnum):
 
 
 class SourceAssets(StrEnum):
+    OMITTED = "omitted"
     CONSUMED = "consumed"
     COMPLETE = "complete"

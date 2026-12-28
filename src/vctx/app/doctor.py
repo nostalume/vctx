@@ -39,7 +39,6 @@ def doctor_report(
     resolved = load_resolved_config(
         PrepareRequest(
             inputs=["doctor"],
-            out_dir=Path("."),
             config_path=config_path,
             cache_dir=cache_dir,
             target=target,

@@ -7,7 +7,14 @@ from pathlib import PurePosixPath
 from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from vctx.options import SourceAssetScope
 from vctx.source.session import EffectReceipt, Revision, SourceCapability, SourceRecord
@@ -163,6 +170,10 @@ class ManifestSource(ClosedModel):
     asset_scope: SourceAssetScope | None = None
     source_capabilities: set[SourceCapability] | None = None
 
+    @field_serializer("source_capabilities", when_used="json")
+    def sorted_capabilities(self, value: set[SourceCapability] | None) -> list[str] | None:
+        return sorted(value) if value is not None else None
+
     @field_validator("key")
     @classmethod
     def key_is_portable(cls, value: str) -> str:
@@ -187,11 +198,12 @@ class ManifestSource(ClosedModel):
                 raise ValueError("product outcome references an unlisted artifact")
         return self
 
+    @property
+    def ready(self) -> set[str]:
+        return {item.product for item in self.outcomes if item.status == "ready"}
+
     def effective_asset_scope(self) -> SourceAssetScope:
-        retained = any(
-            item.product == "source-assets" and item.status == "ready" for item in self.outcomes
-        )
-        return self.asset_scope or ("consumed" if retained else "omitted")
+        return self.asset_scope or ("consumed" if "source-assets" in self.ready else "omitted")
 
 
 class Manifest(ClosedModel):
@@ -226,11 +238,6 @@ class Manifest(ClosedModel):
             values = [str(getattr(source, field)).casefold() for source in self.sources]
             if len(values) != len(set(values)):
                 raise ValueError(f"manifest source {field} values must be unique")
-        revisions = [
-            (source.id, source.revision.kind, source.revision.value) for source in self.sources
-        ]
-        if len(revisions) != len(set(revisions)):
-            raise ValueError("manifest source identity/revision pairs must be unique")
         return self
 
 
@@ -271,9 +278,6 @@ class ManifestBuilder:
     def finish(
         self, status: RunStatus, artifacts: list[ArtifactRef], receipts: list[EffectReceipt]
     ) -> ManifestSource:
-        unique = {artifact.path.casefold(): artifact for artifact in artifacts}
-        if len(unique) != len(artifacts):
-            raise ValueError("each retained file must have exactly one artifact record")
         outcomes = dict(self.outcomes)
         if self.omissions:
             outcomes["prepare"] = ProductOutcome(

@@ -14,8 +14,9 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
-from vctx.errors import CacheError, OfflineSourceError
+from vctx.errors import CacheError, NoTranscriptError, OfflineSourceError
 from vctx.source.session import (
+    AsrAudioRequest,
     EffectReceipt,
     MediaAsset,
     MediaPermit,
@@ -65,6 +66,8 @@ class CachedSourceSession:
     def transcript(self, *, permit: SubtitlePermit) -> TranscriptPayload:
         del permit
         if self.subtitle is None:
+            if self.store.get_media(self.record_id, AsrAudioRequest()) is not None:
+                raise NoTranscriptError("no cached subtitles; using cached audio")
             raise OfflineSourceError("offline subtitle cache miss")
         self.receipts.append(
             EffectReceipt(operation="subtitle", status="cache_hit", purpose="transcript")
@@ -73,7 +76,7 @@ class CachedSourceSession:
 
     def media(self, *, request: MediaRequest, permit: MediaPermit) -> MediaAsset:
         del permit
-        asset = None if request.refresh else self.store.get_media(self.record_id, request)
+        asset = self.store.get_media(self.record_id, request)
         if asset is None:
             raise OfflineSourceError("offline media cache miss")
         self.receipts.append(_media_receipt(request, status="cache_hit", selected=asset.format_id))
@@ -331,8 +334,7 @@ class SourceStore:
         try:
             blob = self._put_path(asset.local_path)
             record_id = _record_id(record)
-            entry = _admit_media_asset(asset)
-            body = entry.model_dump(mode="json", exclude={"local_path", "sha256"})
+            body = asset.model_dump(mode="json", exclude={"local_path", "sha256"})
             with self._connect() as connection:
                 connection.execute(
                     "INSERT INTO asset(record_id, kind, digest, size, body) "
@@ -346,7 +348,7 @@ class SourceStore:
                         json.dumps(body, sort_keys=True, separators=(",", ":")),
                     ),
                 )
-            return entry.model_copy(
+            return asset.model_copy(
                 update={
                     "local_path": self.root / "blobs" / blob.sha256,
                     "sha256": blob.sha256,
@@ -496,20 +498,12 @@ def _record_id(record: SourceRecord) -> str:
 
 
 def _file_digest(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _media_key(request: MediaRequest) -> str:
     return "media:asr" if request.kind == "asr_audio" else f"media:visual:{request.profile}"
-
-
-def _admit_media_asset(asset: MediaAsset) -> MediaAsset:
-    capabilities = {value for value in asset.capabilities if value in {"audio", "video"}}
-    return asset.model_copy(update={"capabilities": capabilities})
 
 
 def _media_receipt(

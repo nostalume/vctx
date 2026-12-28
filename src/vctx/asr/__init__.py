@@ -144,7 +144,7 @@ def plan_asr(
         return AsrPlan(
             selected="local",
             provider_id="faster-whisper",
-            model_id=policy.model_ref() or environment.model_id or "small",
+            model_id=(policy.model_ref() or environment.model_id or "small").removeprefix("local:"),
             reason="default local ASR route available",
         )
     return AsrPlan(

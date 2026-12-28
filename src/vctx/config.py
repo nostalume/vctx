@@ -114,6 +114,7 @@ class ConfigModel(BaseModel):
 
 
 class YtDlpSourceOptions(ConfigModel):
+    allow_video_fallback: StrictBool = True
     session: SourceSession = Field(default_factory=NoSourceSession)
     network: SourceNetwork = Field(default_factory=DirectSourceNetwork)
     playlist: PlaylistSelection = Field(default_factory=DefaultPlaylistSelection)
@@ -183,7 +184,7 @@ InstanceCachePolicy = Literal["persistent", "disabled"]
 
 class PrepareRequest(BaseModel):
     inputs: list[str] = Field(min_length=1)
-    out_dir: Path
+    out_dir: Path | None = None
     overwrite: bool = False
     chunk_max_chars: int | None = None
     chunk_max_seconds: int | None = None
@@ -202,6 +203,10 @@ class PrepareRequest(BaseModel):
     media_quality: MediaQuality | None = None
     start_seconds: float | None = Field(default=None, ge=0)
     end_seconds: float | None = Field(default=None, gt=0)
+
+    @property
+    def interval(self) -> tuple[float, float | None] | None:
+        return None if self.start_seconds is None else (self.start_seconds, self.end_seconds)
 
     @model_validator(mode="after")
     def valid_interval(self) -> PrepareRequest:
@@ -300,6 +305,7 @@ class SummaryConfig(BaseModel):
 
 
 class OutputConfig(BaseModel):
+    directory: Path | None = None
     projections: set[Projection]
     chunk_max_chars: int
     chunk_max_seconds: int | None
@@ -307,6 +313,7 @@ class OutputConfig(BaseModel):
 
 
 class OutputInput(ConfigModel):
+    directory: Path | None = None
     projections: set[Projection] | None = None
     chunk_max_chars: int | None = None
     chunk_max_seconds: int | None = None
@@ -387,13 +394,9 @@ def _resolve_ytdlp_source_paths(
 ) -> YtDlpSourceOptions:
     if not isinstance(options.session, CookieFileSourceSession):
         return options
-    return options.model_copy(
-        update={
-            "session": options.session.model_copy(
-                update={"path": paths.resolve_config_path(options.session.path)}
-            )
-        }
-    )
+    path = paths.resolve_config_path(options.session.path)
+    session = options.session.model_copy(update={"path": path})
+    return options.model_copy(update={"session": session})
 
 
 def _resolve_instance_registry(
@@ -477,10 +480,7 @@ def _absolute(path: Path) -> Path:
 
 
 def _coalesce[T](*values: T | None, default: T) -> T:
-    for value in values:
-        if value is not None:
-            return value
-    return default
+    return next((value for value in values if value is not None), default)
 
 
 def _resolve_policy(
@@ -604,6 +604,7 @@ def _resolve_config(
         raise ValueError("complete source assets conflict with deprecated retention opt-out")
     asset_scope: SourceAssetScope = requested_assets.value if retain_media else "omitted"
 
+    directory = config.output.directory
     return ResolvedConfig(
         target=target,
         runtime=RuntimeConfig(
@@ -619,16 +620,13 @@ def _resolve_config(
         evidence=evidence,
         summary=summary,
         output=OutputConfig(
+            directory=path_context.resolve_config_path(directory) if directory else None,
             projections=projections,
             chunk_max_chars=_coalesce(
-                request.chunk_max_chars,
-                config.output.chunk_max_chars,
-                default=6000,
+                request.chunk_max_chars, config.output.chunk_max_chars, default=6000
             ),
             chunk_max_seconds=_coalesce(
-                request.chunk_max_seconds,
-                config.output.chunk_max_seconds,
-                default=None,
+                request.chunk_max_seconds, config.output.chunk_max_seconds, default=None
             ),
             source_assets=asset_scope,
         ),

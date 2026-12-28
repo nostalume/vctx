@@ -3,8 +3,8 @@ from __future__ import annotations
 import logging
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
-from types import TracebackType
 from typing import Self
 
 from vctx.ai import (
@@ -24,6 +24,7 @@ from vctx.artifact.manifest import (
     ManifestBuilder,
     ManifestSource,
     ProductOutcome,
+    retained_capabilities,
     source_key,
 )
 from vctx.asr import AsrEnvironment, AsrRuntimePool
@@ -32,13 +33,13 @@ from vctx.errors import CacheError, NoTranscriptError, ProviderError, SourceAsse
 from vctx.model.store import ModelLifecycleError, ModelStore
 from vctx.net import HttpxNetRuntime, NetRuntime
 from vctx.source.admission import open_source, select_source
+from vctx.source.local import local_id
 from vctx.source.session import (
     AsrAudioRequest,
     MediaAsset,
     MediaPermit,
     MediaRegistry,
     ObservePermit,
-    SourceCapability,
     SourceSession,
     SubtitlePermit,
     VideoMetadata,
@@ -61,12 +62,7 @@ class RunRuntimes:
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
+    def __exit__(self, *_: object) -> None:
         self.asr.close()
         close = getattr(self.net, "close", None)
         if close is not None:
@@ -76,10 +72,10 @@ class RunRuntimes:
 @dataclass
 class PrepareRun:
     request: PrepareRequest
+    out_dir: Path
     resolved: ResolvedConfig
     manifest: ManifestBuilder
     source_cache: SourceStore
-    model_root: Path
     source: SourceSession
     metadata: VideoMetadata
     subtitle_permit: SubtitlePermit
@@ -87,7 +83,6 @@ class PrepareRun:
     runtimes: RunRuntimes
     ai_bindings: dict[AiTask, AiBinding] = field(default_factory=dict)
     ocr_runtime: OcrAdmission | None = None
-    asr_environment: AsrEnvironment | None = None
     media: MediaRegistry = field(default_factory=MediaRegistry)
     subtitle: TranscriptPayload | None = None
     artifacts: list[ArtifactRef] = field(default_factory=list)
@@ -128,35 +123,43 @@ class PrepareRun:
             raise NoTranscriptError(f"source media lacks required {required} capability")
         return self.media.adopt(asset)
 
-    def load_asr_environment(self) -> AsrEnvironment:
-        if self.asr_environment is None:
-            self.asr_environment = _load_asr_environment(self.resolved)
-        return self.asr_environment
+    @cached_property
+    def asr_instance(self) -> AsrInstanceConfig | None:
+        policy = self.resolved.asr
+        if policy.disabled():
+            return None
+        if name := policy.instance_name():
+            return self.resolved.instances.asr[name]
+        return AsrInstanceConfig(
+            type="local-faster-whisper", model=select_asr_model_id(self.resolved)
+        )
+
+    def asr_environment(self) -> AsrEnvironment:
+        if not self.asr_instance:
+            return AsrEnvironment()
+        model = self.asr_instance.model or "small"
+        if not self.resolved.asr.instance_name():
+            try:
+                ModelStore(self.resolved.cache.model_dir).require("asr", asr_model_id=model)
+            except ModelLifecycleError, OSError:
+                return AsrEnvironment()
+        return AsrEnvironment(installed=True, model_id=model)
 
     def finish(
         self, artifacts: list[ArtifactRef], outcomes: list[ProductOutcome]
     ) -> ManifestSource:
         for outcome in outcomes:
             self.manifest.add_outcome(outcome)
-        requested = next(item for item in outcomes if item.product == self.resolved.target)
-        status = (
-            "ok"
-            if requested.status == "ready" and all(item.status == "ready" for item in outcomes)
-            else "partial"
-        )
+        status = "ok" if all(o.status == "ready" for o in outcomes) else "partial"
         return self.manifest.finish(status, artifacts, self.source.receipts)
 
-    def retain(
-        self, artifacts: list[ArtifactRef], required: set[SourceCapability] | None = None
-    ) -> None:
+    def retain(self, artifacts: list[ArtifactRef]) -> None:
         complete = self.resolved.output.source_assets == "complete"
+        retained_roles = retained_capabilities(artifacts)
         if complete:
             try:
-                capabilities = (
-                    self.source.record.source_capabilities if required is None else required
-                )
-                if capabilities is None:
-                    raise ProviderError("source capabilities are unknown")
+                assert self.source.record.source_capabilities is not None
+                capabilities = self.source.record.source_capabilities - retained_roles
                 if "subtitle" in capabilities and self.subtitle is None:
                     self.subtitle = self.source.transcript(permit=self.subtitle_permit)
                 if "audio" in capabilities:
@@ -167,9 +170,10 @@ class PrepareRun:
                     self.ensure_media(self.visual_media_request())
             except (CacheError, ProviderError) as exc:
                 raise SourceAssetsError(exc) from exc
-        media = list(self.media.assets.values())
         if (
-            not media
+            not retained_roles
+            and not self.media.assets
+            and self.subtitle is None
             and self.resolved.output.source_assets == "consumed"
             and Path(self.request.inputs[0]).is_file()
         ):
@@ -177,12 +181,11 @@ class PrepareRun:
                 self.ensure_media(
                     request=AsrAudioRequest(temp_dir=self.source_cache.path_for("tmp/retention"))
                 )
-            media = list(self.media.assets.values())
         try:
             retained, omissions = retain_source_files(
-                media,
+                [m for m in self.media.assets.values() if not m.capabilities <= retained_roles],
                 self.subtitle,
-                self.request.out_dir,
+                self.out_dir,
                 retain=self.resolved.output.source_assets != "omitted",
             )
         except CacheError as exc:
@@ -203,6 +206,7 @@ def open_prepare_run(
     resolved: ResolvedConfig,
     occupied: dict[str, str],
     runtimes: RunRuntimes,
+    stage: Path,
 ) -> PrepareRun:
     network = "denied" if resolved.runtime.offline else "allowed"
     permit = ObservePermit(operation="prepare", network=network)
@@ -216,15 +220,21 @@ def open_prepare_run(
         net=runtimes.net,
         store=cache,
     )
-    if source.record.lifecycle != "finite":
+    record = source.record
+    if record.lifecycle != "finite":
         raise NoTranscriptError(
-            f"source is {source.record.lifecycle}; prepare requires finite or archived media"
+            f"source is {record.lifecycle}; prepare requires finite or archived media"
         )
-    key = source_key(source.record.source_id, occupied)
-    occupied[key.casefold()] = source.record.source_id
-    lane_request = request.model_copy(update={"out_dir": request.out_dir / key})
+    if selection == "local-file" and record.source_id not in occupied.values():
+        # Bind files in the collection to their relative paths. Existing absolute IDs win.
+        path = Path(request.inputs[0]).resolve()
+        base = stage.parent.resolve()
+        if path.anchor == base.anchor:
+            record.source_id = record.metadata.id = local_id(path.relative_to(base, walk_up=True))
+    key = source_key(record.source_id, occupied)
+    occupied[key] = record.source_id
     manifest = ManifestBuilder(
-        source.record,
+        record,
         key,
         offline=resolved.runtime.offline,
         asset_scope=resolved.output.source_assets,
@@ -237,14 +247,17 @@ def open_prepare_run(
         resolved.runtime.offline,
     )
     manifest.add_step("source.detect", "ok", source.name)
-    metadata = source.record.metadata
+    metadata = record.metadata
+    if metadata.source.kind == "file" and resolved.output.source_assets == "omitted":
+        ref = metadata.source.model_copy(update={"value": Path(metadata.source.value).name})
+        metadata = metadata.model_copy(update={"source": ref})
     manifest.add_step("metadata.extract", "ok")
     return PrepareRun(
-        request=lane_request,
+        request=request,
+        out_dir=stage / key,
         resolved=resolved,
         manifest=manifest,
         source_cache=cache,
-        model_root=resolved.cache.model_dir,
         source=source,
         metadata=metadata,
         subtitle_permit=SubtitlePermit(network=permit.network),
@@ -260,7 +273,7 @@ def open_prepare_run(
 
 
 def _ai_bindings(resolved: ResolvedConfig) -> dict[AiTask, AiBinding]:
-    if resolved.runtime.offline:
+    if resolved.runtime.offline or resolved.target == "transcript":
         return {}
     try:
         keyring: Keyring | None = system_keyring()
@@ -285,37 +298,3 @@ def _ai_bindings(resolved: ResolvedConfig) -> dict[AiTask, AiBinding]:
         if binding is not None:
             bindings[task] = binding
     return bindings
-
-
-def _load_asr_environment(resolved: ResolvedConfig) -> AsrEnvironment:
-    instance_name = resolved.asr.instance_name()
-    instance = select_asr_instance(resolved)
-    if instance is None:
-        return AsrEnvironment()
-    if instance.type == "local-faster-whisper":
-        model_id = instance.model or select_asr_model_id(resolved)
-        prepared = instance_name is not None or _builtin_asr_ready(
-            resolved.cache.model_dir, model_id
-        )
-        return AsrEnvironment(
-            installed=prepared,
-            model_id=model_id,
-        )
-    return AsrEnvironment()
-
-
-def select_asr_instance(resolved: ResolvedConfig) -> AsrInstanceConfig | None:
-    name = resolved.asr.instance_name()
-    if name is not None:
-        return resolved.instances.asr.get(name)
-    if resolved.asr.enabled:
-        return AsrInstanceConfig(type="local-faster-whisper", model=select_asr_model_id(resolved))
-    return None
-
-
-def _builtin_asr_ready(model_root: Path, model_id: str) -> bool:
-    try:
-        ModelStore(model_root).require("asr", asr_model_id=model_id)
-    except ModelLifecycleError, OSError:
-        return False
-    return True

@@ -2,23 +2,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import TracebackType
-from typing import TypeAlias, cast
+from typing import cast
 
 import pytest
 from typer.testing import CliRunner
 
-from tests.support import asr_ready
+from tests.support import asr_ready, tree_bytes
+from vctx.artifact.manifest import Manifest
 from vctx.cli import app
 from vctx.errors import ProviderError
 from vctx.source.session import MediaAsset
 from vctx.source.ytdlp import YtDlpInfo, YtDlpParams
 
 runner = CliRunner()
-
-JsonScalar: TypeAlias = str | int | float | bool | None  # noqa: UP040
-JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]  # noqa: UP040
-JsonObject: TypeAlias = dict[str, JsonValue]  # noqa: UP040
 
 
 class FakeYoutubeDLMedia:
@@ -32,26 +28,14 @@ class FakeYoutubeDLMedia:
     def __enter__(self) -> FakeYoutubeDLMedia:
         return self
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        return None
+    def __exit__(self, *_: object) -> None:
+        pass
 
     def extract_info(self, value: str, download: bool = False) -> YtDlpInfo:
         assert value == "https://video.example/watch?v=no-captions"
-        self.calls.append((download, self.params))
         if download:
-            paths = cast(dict[str, object], self.params["paths"])
-            type(self).downloaded_path = Path(str(paths["home"])) / "example__no-captions.m4a"
-            type(self).downloaded_path.parent.mkdir(parents=True, exist_ok=True)
-            type(self).downloaded_path.write_bytes(b"fake downloaded audio")
-            return {
-                **self.info,
-                "requested_downloads": [{"filepath": str(self.downloaded_path)}],
-            }
+            return self.process_ie_result(self.info, download)
+        self.calls.append((download, self.params))
         return self.info
 
     def process_ie_result(self, info: YtDlpInfo, download: bool = False) -> YtDlpInfo:
@@ -90,7 +74,7 @@ def test_prepare_url_without_subtitles_downloads_media_and_runs_asr(
     monkeypatch.setattr(ytdlp_module._yt_dlp(), "YoutubeDL", FakeYoutubeDLMedia)
 
     class FakeAsrAdapter:
-        def __init__(self, **kwargs: JsonValue) -> None:
+        def __init__(self, **kwargs: object) -> None:
             del kwargs
 
         def transcribe(self, media_asset: MediaAsset, **options: object) -> object:
@@ -102,7 +86,9 @@ def test_prepare_url_without_subtitles_downloads_media_and_runs_asr(
     monkeypatch.setattr(asr_module, "FasterWhisperAsrAdapter", FakeAsrAdapter)
     config_path = tmp_path / "vctx.toml"
     config_path.write_text(
-        """
+        f"""
+[source.yt_dlp]
+allow_video_fallback = {str(retain_media).lower()}
 [transforms.asr]
 use = "instance:local-default"
 
@@ -125,39 +111,26 @@ model = "tiny"
         str(config_path),
     ]
     if not retain_media:
-        args.append("--no-retain-media")
+        args.extend(["--source-assets", "omitted"])
     result = runner.invoke(app, args)
 
     assert result.exit_code == 0, result.output
-    manifest = cast(JsonObject, json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")))
-    source_entry = cast(JsonObject, cast(list[JsonObject], manifest["sources"])[0])
-    lane = out_dir / cast(str, source_entry["path"])
-    assert manifest["status"] == "ok"
-    artifacts = cast(list[JsonObject], source_entry["artifacts"])
-    retained = [item for item in artifacts if item["kind"] == "source_audio"]
-    if retain_media:
-        assert len(retained) == 1
-        assert (lane / cast(str, retained[0]["path"])).is_file()
-    else:
-        assert retained == []
-        assert not (lane / "assets").exists()
-    effects = cast(list[JsonObject], source_entry["effects"])
-    route = next(item for item in effects if item["operation"] == "asr")
-    assert (route["route"], route["provider"], route["model"]) == (
-        "local",
-        "faster-whisper",
-        "tiny",
-    )
-    clean = cast(
-        JsonObject,
-        json.loads((lane / "transcript.json").read_text(encoding="utf-8")),
-    )
-    segments = cast(list[JsonObject], clean["segments"])
-    assert segments[0]["text"] == "URL ASR text."
+    manifest = Manifest.model_validate_json((out_dir / "manifest.json").read_bytes())
+    (source,) = manifest.sources
+    lane = out_dir / source.path
+    assert manifest.status == "ok"
+    retained = [a.path for a in source.artifacts if a.kind == "source_audio"]
+    assert len(retained) == int(retain_media)
+    assert all((lane / name).is_file() for name in retained)
+    assert not (lane / "assets").exists()
+    route = next(item for item in source.effects if item.operation == "asr")
+    assert (route.route, route.provider, route.model) == ("local", "faster-whisper", "tiny")
+    clean = json.loads((lane / "transcript.json").read_bytes())
+    assert clean["segments"][0]["text"] == "URL ASR text."
     assert any(download for download, _params in FakeYoutubeDLMedia.calls)
     download_params = [params for download, params in FakeYoutubeDLMedia.calls if download][0]
     assert download_params["skip_download"] is False
-    assert download_params["format"] == "bestaudio/best"
+    assert download_params["format"] == ("bestaudio/best" if retain_media else "bestaudio")
     assert download_params["paths"] == {
         "home": str(tmp_path / "cache" / "source" / "tmp" / "yt-dlp"),
         "temp": str(tmp_path / "cache" / "source" / "tmp" / "yt-dlp"),
@@ -165,13 +138,16 @@ model = "tiny"
     assert FakeYoutubeDLMedia.downloaded_path.parent == (
         tmp_path / "cache" / "source" / "tmp" / "yt-dlp"
     )
+    FakeYoutubeDLMedia.calls.clear()
+    copy = tmp_path / "restored"
+    offline = runner.invoke(
+        app, [*(str(copy) if a == str(out_dir) else a for a in args), "--offline"]
+    )
+    assert offline.exit_code == 0 and not FakeYoutubeDLMedia.calls, offline.output
+    before = (lane / "transcript.json").read_bytes()
+    assert (copy / source.path / "transcript.json").read_bytes() == before
     if retain_media:
-        before = (lane / "transcript.json").read_bytes()
-        prior_tree = {
-            path.relative_to(out_dir): path.read_bytes()
-            for path in out_dir.rglob("*")
-            if path.is_file()
-        }
+        prior_tree = tree_bytes(out_dir)
         process = FakeYoutubeDLMedia.process_ie_result
         monkeypatch.setattr(
             FakeYoutubeDLMedia,
@@ -180,28 +156,15 @@ model = "tiny"
         )
         failed = runner.invoke(app, [*args, "--source-assets", "complete"])
         assert failed.exit_code == 7
-        assert {
-            path.relative_to(out_dir): path.read_bytes()
-            for path in out_dir.rglob("*")
-            if path.is_file()
-        } == prior_tree
+        assert tree_bytes(out_dir) == prior_tree
         monkeypatch.setattr(FakeYoutubeDLMedia, "process_ie_result", process)
         FakeYoutubeDLMedia.calls = []
         upgraded = runner.invoke(app, [*args, "--source-assets", "complete"])
         assert upgraded.exit_code == 0, upgraded.output
-        complete = cast(
-            JsonObject,
-            cast(
-                list[JsonObject],
-                cast(JsonObject, json.loads((out_dir / "manifest.json").read_text()))["sources"],
-            )[0],
-        )
-        assert complete["asset_scope"] == "complete"
+        complete = Manifest.model_validate_json((out_dir / "manifest.json").read_bytes()).sources[0]
+        assert complete.asset_scope == "complete"
         assert (lane / "transcript.json").read_bytes() == before
-        assert {item["kind"] for item in cast(list[JsonObject], complete["artifacts"])} >= {
-            "source_audio",
-            "source_video",
-        }
+        assert {a.kind for a in complete.artifacts} >= {"source_audio", "source_video"}
         downloads = [params for download, params in FakeYoutubeDLMedia.calls if download]
         assert len(downloads) == 1 and "bestvideo" in cast(str, downloads[0]["format"])
         FakeYoutubeDLMedia.calls = []

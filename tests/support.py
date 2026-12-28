@@ -6,6 +6,10 @@ from vctx.asr import AsrReady, AsrReceipt
 from vctx.transcript import Transcript, TranscriptProvenance, TranscriptSegment
 
 
+def tree_bytes(root: Path) -> dict[Path, bytes]:
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
 def local_asr_model(root: Path) -> Path:
     model = root / "model"
     model.mkdir(exist_ok=True)
