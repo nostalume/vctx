@@ -3,6 +3,20 @@
 This file records user-visible changes to vctx. The current CLI and pack contract
 is documented in [docs/api.md](docs/api.md).
 
+## Unreleased
+
+## 0.4.4 — 2026-12-28
+
+- Set `output.directory` once and use `vctx prepare INPUT...` in the project.
+- Select `source_assets = "omitted"` to leave originals out of new packs.
+  Disable `source.yt_dlp.allow_video_fallback` to require audio-only ASR downloads.
+- Reusing a successful pack leaves its manifest untouched. Batch errors identify
+  failed input positions.
+- Keep prior transcripts when a refresh fails. Rebuild changed chunks and
+  Markdown views locally, and distinguish ASR intervals and model choices.
+- Recover from cached audio offline. New local inputs keep their identities
+  when the collection moves with its directory structure intact.
+
 ## 0.4.3 — 2026-09-12
 
 ### Fixed
